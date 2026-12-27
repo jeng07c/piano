@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Falling notes piano</title>
+<style>
+html,body{margin:0;height:100%;background:#0d0f14;color:#e8e6e1;font:15px system-ui,sans-serif}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);box-sizing:border-box}
+header{display:flex;flex-wrap:wrap;gap:8px;padding:8px;align-items:center}
+button,select,label{background:#1b1f29;color:inherit;border:1px solid #323847;border-radius:8px;padding:9px 12px;font:inherit}
+button.on{background:#e8e6e1;color:#0d0f14}
+input[type=file]{display:none}
+#seek{width:calc(100% - 16px);margin:0 8px;accent-color:#ff8a2a}
+canvas{flex:1;min-height:0;width:100%;touch-action:none}
+#msg{padding:2px 10px;min-height:1.3em;color:#aab}
+</style></head><body>
+<header>
+<label>Open MIDI<input id="file" type="file" accept=".mid,.midi,audio/midi"></label>
+<button id="play">Play</button><button id="restart">Restart</button>
+<select id="speed" aria-label="Speed"><option value=".25">25%</option><option value=".5">50%</option><option value=".75">75%</option><option value="1" selected>100%</option></select>
+<select id="hand" aria-label="Practice hand"><option value="b">Both hands</option><option value="r">Right hand</option><option value="l">Left hand</option></select>
+<button id="wait">Wait for me</button>
+<button id="mic">Use microphone</button>
+<button id="a">Set loop start</button><button id="b">Set loop end</button><button id="clear">Clear loop</button>
+</header>
+<input id="seek" type="range" min="0" max="1000" value="0" aria-label="Progress">
+<div id="msg">Open a MIDI file to begin.</div>
+<canvas id="c"></canvas>
+<script>
+const $=id=>document.getElementById(id),cv=$('c'),g=cv.getContext('2d');
+let notes=[],end=0,t=-2,playing=false,last=0,A=null,B=null,waiting=false,lo=48,hi=84,idx=0,ac,keys=[];
+const held=new Set(),pressed=new Set();
+
+function parse(buf){
+ const d=new DataView(buf);let p=0;
+ const str=n=>{let s='';while(n--)s+=String.fromCharCode(d.getUint8(p++));return s};
+ const u=n=>{let v=0;while(n--)v=v*256+d.getUint8(p++);return v};
+ const vl=()=>{let v=0,b;do{b=d.getUint8(p++);v=v*128+(b&127)}while(b&128);return v};
+ if(str(4)!=='MThd')throw Error('This is not a MIDI file.');
+ const len=u(4);u(2);const n=u(2),div=u(2);p=8+len;
+ if(div&0x8000)throw Error('This MIDI timing format is not supported. Try another export.');
+ const tempos=[[0,500000]],tracks=[];
+ for(let i=0;i<n&&p<d.byteLength;i++){
+  const id=str(4),l=u(4),stop=p+l;if(id!=='MTrk'){p=stop;i--;continue}
+  let tick=0,st=0,name='',finger=null;const open={},out=[];
+  while(p<stop){
+   tick+=vl();if(d.getUint8(p)&128)st=u(1);
+   if(st===255){const type=u(1),l2=vl(),e=p+l2;
+    if(type===81)tempos.push([tick,u(3)]);
+    else if(type===3)name=str(l2);
+    else if(type===1||type===5){const s=str(l2).trim();if(/^[1-5]$/.test(s))finger={s,tick}}
+    p=e;continue}
+   if(st>=240){const l2=vl();p+=l2;continue}
+   const k=st>>4,ch=st&15,x=u(1),y=(k===12||k===13)?0:u(1),key=ch+':'+x;
+   if(ch===9)continue;
+   if(k===9&&y){(open[key]=open[key]||[]).push({m:x,s:tick,f:finger&&finger.tick===tick?finger.s:''});finger=null}
+   else if(k===8||k===9){const o=open[key]&&open[key].shift();if(o){o.e=tick;out.push(o)}}
+  }
+  p=stop;if(out.length)tracks.push({name,out});
+ }
+ if(!tracks.length)throw Error('No notes found in this file.');
+ tempos.sort((a,b)=>a[0]-b[0]);
+ const sec=tk=>{let s=0,pt=0,us=500000;for(const[a,v]of tempos){if(a>=tk)break;s+=(a-pt)*us/div/1e6;pt=a;us=v}return s+(tk-pt)*us/div/1e6};
+ const avg=r=>r.out.reduce((s,o)=>s+o.m,0)/r.out.length;
+ tracks.sort((a,b)=>avg(b)-avg(a));
+ const res=[];
+ tracks.forEach((r,i)=>r.out.forEach(o=>{
+  const h=/left|\blh\b/i.test(r.name)?'l':/right|\brh\b/i.test(r.name)?'r':tracks.length===1?(o.m<60?'l':'r'):i===0?'r':'l';
+  const s=sec(o.s);res.push({m:o.m,s,d:Math.max(.05,sec(o.e)-s),h,f:o.f})}));
+ return res.sort((a,b)=>a.s-b.s);
+}
+
+const mine=n=>$('hand').value==='b'||$('hand').value===n.h;
+function audio(){ac=ac||new(window.AudioContext||window.webkitAudioContext)();ac.resume()}
+function tone(m,dur){
+ if(!ac||mic)return;const now=ac.currentTime,out=ac.createGain(),f=440*2**((m-69)/12);
+ out.gain.setValueAtTime(0,now);out.gain.linearRampToValueAtTime(.16,now+.01);
+ out.gain.exponentialRampToValueAtTime(.04,now+Math.max(.1,dur));
+ out.gain.exponentialRampToValueAtTime(.0001,now+dur+.4);out.connect(ac.destination);
+ [[1,1],[2,.25],[3,.08]].forEach(([h,v])=>{const o=ac.createOscillator(),a=ac.createGain();o.frequency.value=f*h;a.gain.value=v;o.connect(a).connect(out);o.start(now);o.stop(now+dur+.45)});
+}
+function jump(x){t=x;idx=notes.findIndex(n=>n.s>=x);if(idx<0)idx=notes.length;pressed.clear();waiting=false}
+function setPlay(v){playing=v&&notes.length>0;$('play').textContent=playing?'Pause':'Play'}
+function press(m){held.add(m);pressed.add(m)}
+
+function step(dt){
+ let nt=t+dt*+$('speed').value;waiting=false;
+ if(B!==null&&nt>=B){jump(A??0);return}
+ while(idx<notes.length&&notes[idx].s<=nt){
+  const s=notes[idx].s,chord=[];for(let i=idx;i<notes.length&&notes[i].s-s<.03;i++)chord.push(notes[i]);
+  if($('wait').classList.contains('on')&&chord.some(n=>mine(n)&&!pressed.has(n.m))){t=s;waiting=true;return}
+  chord.forEach(n=>tone(n.m,n.d/+$('speed').value));idx+=chord.length;pressed.clear();
+ }
+ t=nt;
+ if(t>end+1){jump(A??-2);if(A===null)setPlay(false)}
+}
+
+function draw(){
+ const r=devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
+ if(cv.width!==Math.round(W*r)||cv.height!==Math.round(H*r)){cv.width=Math.round(W*r);cv.height=Math.round(H*r)}
+ g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,W,H);
+ const black=m=>[1,3,6,8,10].includes(m%12);
+ let whites=0;for(let m=lo;m<=hi;m++)if(!black(m))whites++;
+ const w=W/whites,kh=Math.min(H*.24,w*5.5),top=H-kh;let x=0;keys=[];
+ for(let m=lo;m<=hi;m++){
+  if(black(m))keys.push({m,x:x-w*.3,w:w*.6,h:kh*.62,b:1});
+  else{keys.push({m,x,w,h:kh});if(m%12===0||m%12===5){g.fillStyle='#2a2f3b';g.fillRect(x,0,1,top)}x+=w}
+ }
+ const px=top/3.5,lit={};
+ const col=h=>h==='r'?'#ff8a2a':'#2fd0c0';
+ for(const n of notes){
+  if(n.s>t+3.6)break;if(n.s+n.d<t)continue;
+  const k=keys[n.m-lo];if(!k)continue;
+  const y=top-(n.s+n.d-t)*px,h=Math.max(8,n.d*px-3);
+  g.globalAlpha=mine(n)?1:.35;g.fillStyle=col(n.h);
+  g.beginPath();g.roundRect?g.roundRect(k.x+2,y,k.w-4,h,6):g.rect(k.x+2,y,k.w-4,h);g.fill();
+  if(n.f){g.fillStyle='#000';g.textAlign='center';g.font='bold 14px system-ui';g.fillText(n.f,k.x+k.w/2,y+h-6)}
+  if(n.s<=t+.001)lit[n.m]=col(n.h);
+  g.globalAlpha=1;
+ }
+ g.fillStyle='#000';g.fillRect(0,0,W,0);
+ for(const b of [0,1])for(const k of keys)if(!!k.b===!!b){
+  g.fillStyle=lit[k.m]||(held.has(k.m)?'#b9a7ff':b?'#15171c':'#f4f2ec');
+  g.fillRect(k.x+.5,top,k.w-1,k.h);
+  if(k.m===60){g.fillStyle='#666';g.textAlign='center';g.font='11px system-ui';g.fillText('C4',k.x+k.w/2,H-6)}
+ }
+}
+function frame(now){
+ const dt=Math.min(.05,(now-last)/1000);last=now;
+ if(mic)listen(now);
+ if(playing)step(dt);
+ if(end)$('seek').value=Math.max(0,t/end*1000);
+ draw();requestAnimationFrame(frame);
+}
+
+$('file').onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;
+ try{notes=parse(await f.arrayBuffer());
+  end=Math.max(...notes.map(n=>n.s+n.d));
+  lo=Math.min(48,Math.floor(Math.min(...notes.map(n=>n.m))/12)*12);
+  hi=Math.max(84,Math.ceil(Math.max(...notes.map(n=>n.m))/12)*12);
+  A=B=null;setPlay(false);jump(-2);$('msg').textContent=f.name;
+ }catch(err){$('msg').textContent=err.message}
+ e.target.value='';
+};
+$('play').onclick=()=>{audio();setPlay(!playing)};
+$('restart').onclick=()=>jump((A??0)-2);
+$('seek').oninput=e=>jump(e.target.value/1000*end);
+$('hand').onchange=()=>pressed.clear();
+$('wait').onclick=e=>{e.target.classList.toggle('on');pressed.clear();connect()};
+const loopText=()=>$('msg').textContent=`Loop: ${A===null?'beginning':A.toFixed(1)+' s'} to ${B===null?'end':B.toFixed(1)+' s'}`;
+$('a').onclick=()=>{A=Math.max(0,t);if(B!==null&&B<=A)B=null;loopText()};
+$('b').onclick=()=>{if(t<=(A??0)+.2){$('msg').textContent='Move past the loop start, then set the end.';return}B=t;loopText()};
+$('clear').onclick=()=>{A=B=null;loopText()};
+
+const touches={};
+cv.onpointerdown=e=>{
+ audio();const b=cv.getBoundingClientRect(),x=e.clientX-b.left,y=e.clientY-b.top;
+ const top=b.height-(keys[0]?keys[0].h:0);if(y<top)return;
+ const hit=k=>x>=k.x&&x<k.x+k.w&&y-top<k.h;
+ const k=keys.find(k=>k.b&&hit(k))||keys.find(k=>!k.b&&hit(k));
+ if(k){touches[e.pointerId]=k.m;press(k.m);if(!waiting)tone(k.m,.5)}
+};
+cv.onpointerup=cv.onpointercancel=cv.onpointerleave=e=>{held.delete(touches[e.pointerId]);delete touches[e.pointerId]};
+
+let midi;
+async function connect(){
+ if(midi)return;
+ if(!navigator.requestMIDIAccess){$('msg').textContent='This browser has no MIDI keyboard support. Tap the on-screen keys instead.';return}
+ try{midi=await navigator.requestMIDIAccess();
+  const bind=()=>{let n=0;midi.inputs.forEach(i=>{n++;i.onmidimessage=({data:[s,m,v]})=>{const k=s>>4;if(k===9&&v)press(m);else if(k===8||k===9)held.delete(m)}});
+   $('msg').textContent=n?'MIDI keyboard connected.':'No MIDI keyboard found. Plug one in, or tap the on-screen keys.'};
+  midi.onstatechange=bind;bind();
+ }catch(e){$('msg').textContent='MIDI access was blocked. Allow it in your browser settings, or tap the on-screen keys.'}
+}
+let mic,an,spec,hist=[];const used={};
+$('mic').onclick=async()=>{
+ if(mic){mic.getTracks().forEach(x=>x.stop());mic=null;held.clear();$('mic').classList.remove('on');$('msg').textContent='Microphone off.';return}
+ audio();
+ try{
+  const s=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  an=ac.createAnalyser();an.fftSize=16384;an.smoothingTimeConstant=0;spec=new Float32Array(an.frequencyBinCount);
+  ac.createMediaStreamSource(s).connect(an);mic=s;hist=[];
+  $('mic').classList.add('on');$('wait').classList.add('on');
+  $('msg').textContent='Listening. App sound is off so it only hears your piano.';
+ }catch(e){$('msg').textContent='The microphone did not open. Allow microphone access for this page, then try again.'}
+};
+function listen(now){
+ an.getFloatFrequencyData(spec);
+ const floor=[...spec.slice(20,1500)].sort((a,b)=>a-b)[740],hz=ac.sampleRate/an.fftSize;
+ const max=(f,c)=>{let v=-200;for(let i=Math.floor(f*2**(-c/1200)/hz);i<=Math.ceil(f*2**(c/1200)/hz);i++)v=Math.max(v,spec[i]??-200);return v};
+ const lv={};
+ const next=notes[idx];
+ const want=next&&next.s-t<.35?notes.slice(idx).filter(n=>n.s-next.s<.03&&mine(n)).map(n=>n.m):[];
+ for(let m=lo;m<=hi;m++)lv[m]=max(440*2**((m-69)/12),35);
+ for(const m of want){
+  const f=440*2**((m-69)/12),v=lv[m];
+  const clear=v>-80&&v>floor+25&&v>=max(f,110)-1;
+  const fresh=hist.length&&v-Math.min(...hist.map(h=>h[m]))>6;
+  if(clear&&fresh&&!pressed.has(m)&&now-(used[m]||0)>250){used[m]=now;pressed.add(m);held.add(m);setTimeout(()=>held.delete(m),200)}
+ }
+ hist.push(lv);if(hist.length>12)hist.shift();
+}
+requestAnimationFrame(frame);
+</script></body></html>
